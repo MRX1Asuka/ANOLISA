@@ -114,11 +114,12 @@ class TestInstallOpenclawWrapper(unittest.TestCase):
 
     def test_missing_separate_values_fail_closed(self) -> None:
         for flag in ("--apikey", "--provider"):
-            with self.subTest(flag=flag):
-                proc, captured = self._run_with_stub_python([flag])
-                self.assertNotEqual(proc.returncode, 0)
-                self.assertIsNone(captured)
-                self.assertIn("missing value", proc.stderr)
+            for argv in ([flag], [flag, ""]):
+                with self.subTest(argv=argv):
+                    proc, captured = self._run_with_stub_python(argv)
+                    self.assertEqual(proc.returncode, 1, msg=proc.stderr)
+                    self.assertIsNone(captured)
+                    self.assertEqual(proc.stderr.strip(), f"missing value for {flag}")
 
     def test_zero_arguments_invokes_python_cleanly(self) -> None:
         proc, captured = self._run_with_stub_python([])
