@@ -516,6 +516,8 @@ def convert_session_to_trace(
     total_turns = 0
     last_assistant_key = None
     last_stop_reason = None
+    latest_stop_reason = None
+    all_body_timed = True
     dialogue = task.get("user_agent") or {}
     enabled = isinstance(dialogue, dict) and dialogue.get("enabled", False)
     max_rounds = dialogue.get("max_rounds", 8) if enabled else 0
@@ -616,7 +618,11 @@ def convert_session_to_trace(
         msg = event.get("message", {})
         role = msg.get("role")
         content = msg.get("content", [])
-        timestamp = normalize_timestamp(_session_timestamp(event) or now_iso())
+        raw_timestamp = _session_timestamp(event)
+        parsed_timestamp = _event_time(raw_timestamp) if role in ("user", "assistant", "toolResult") else None
+        if role in ("user", "assistant", "toolResult") and parsed_timestamp is None:
+            all_body_timed = False
+        timestamp = normalize_timestamp(raw_timestamp or now_iso())
 
         if role == "user":
             # Convert user message
@@ -718,11 +724,14 @@ def convert_session_to_trace(
                 "timestamp": timestamp,
             })
 
-            # Match the stable trace order, including retries at the same instant.
-            key = _event_sort_key(body_events[-1])
-            if last_assistant_key is None or key >= last_assistant_key:
-                last_assistant_key = key
-                last_stop_reason = msg.get("stopReason")
+            # Track both timestamp order and file order so fallback clock
+            # timestamps never decide chronology when any message is undated.
+            if parsed_timestamp is not None:
+                key = _event_sort_key(body_events[-1])
+                if last_assistant_key is None or key >= last_assistant_key:
+                    last_assistant_key = key
+                    latest_stop_reason = msg.get("stopReason")
+            last_stop_reason = msg.get("stopReason")
 
             # ClawEval counts each assistant response as one model turn.
             total_turns += 1
@@ -796,14 +805,16 @@ def convert_session_to_trace(
                 _append_tool_dispatch(tool_call_id, tc_info)
 
     # The model still owes a final reply after receiving a tool result.
-    if last_stop_reason in ("aborted", "error", "toolUse"):
+    terminal_stop_reason = latest_stop_reason if all_body_timed else last_stop_reason
+    if terminal_stop_reason in ("aborted", "error", "toolUse"):
         raise ValueError(
-            f"Final assistant turn ended with stopReason={last_stop_reason}"
+            f"Final assistant turn ended with stopReason={terminal_stop_reason}"
         )
 
-    # Sort body events by timestamp (stable sort preserves original order for ties)
-    # Keep unparseable events in source order after the timed events.
-    body_events.sort(key=_event_sort_key)
+    # Sort body events by timestamp only when every body message has a valid
+    # timestamp; otherwise keep file order so replay time cannot reorder turns.
+    if all_body_timed:
+        body_events.sort(key=_event_sort_key)
 
     # 3. Build output: trace_start + sorted body + tail (audit + trace_end)
     output_events: list[dict] = [
